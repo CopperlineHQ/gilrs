@@ -5,6 +5,7 @@
 // http://opensource.org/licenses/MIT>, at your option. This file may not be
 // copied, modified, or distributed except according to those terms.
 
+use super::dualsense;
 use super::io_kit::*;
 use super::FfDevice;
 use crate::{AxisInfo, Event, EventType, PlatformError, PowerInfo};
@@ -457,6 +458,7 @@ struct DeviceInfo {
     entry_id: u64,
     location_id: u32,
     is_connected: bool,
+    dualsense: Option<dualsense::Controls>,
 }
 #[cfg(feature = "serde-serialize")]
 use serde::{Deserialize, Serialize};
@@ -469,7 +471,7 @@ pub struct EvCode {
 }
 
 impl EvCode {
-    fn new(page: u32, usage: u32) -> Self {
+    pub(super) fn new(page: u32, usage: u32) -> Self {
         EvCode { page, usage }
     }
 
@@ -694,6 +696,7 @@ extern "C-unwind" fn device_matching_cb(
                 entry_id,
                 location_id,
                 is_connected: true,
+                dualsense: dualsense::Controls::for_device(device),
             });
 
             device_infos.len() - 1
@@ -752,6 +755,13 @@ unsafe extern "C-unwind" fn input_value_cb(
     // SAFETY: The context is the one we passed in `Gilrs::spawn_thread`.
     let (tx, device_infos): &Context = unsafe { &*(context as *mut _) };
 
+    let element = value.element();
+    let page = element.usage_page();
+    let vendor = page >= kHIDPage_VendorDefinedStart;
+    if vendor && !dualsense::is_input(page, element.usage(), element.report_id()) {
+        return;
+    }
+
     // SAFETY: TODO.
     let device = match unsafe { sender.cast::<IOHIDDevice>().as_ref() } {
         Some(device) => device,
@@ -777,7 +787,7 @@ unsafe extern "C-unwind" fn input_value_cb(
         }
     };
 
-    let device_infos = device_infos.lock().unwrap();
+    let mut device_infos = device_infos.lock().unwrap();
     let id = match device_infos
         .iter()
         .position(|info| info.entry_id == entry_id && info.is_connected)
@@ -788,12 +798,30 @@ unsafe extern "C-unwind" fn input_value_cb(
             return;
         }
     };
+    if vendor {
+        let Some(state) = device_infos[id].dualsense.as_mut() else {
+            return;
+        };
+        let Some(next) = dualsense::Controls::from_value(value) else {
+            return;
+        };
+        let previous = std::mem::replace(state, next);
+        drop(device_infos);
+        next.emit_changes(previous, |event| {
+            let _ = tx.send((Event::new(id, event), None));
+        });
+        return;
+    }
 
-    let element = value.element();
+    let usage = element.usage();
+    if let Some(state) = device_infos[id].dualsense.as_mut() {
+        if element.report_id() == 1 && value.length() == 1 {
+            state.observe_simple(page, usage, value.integer_value() as u8);
+        }
+    }
+    drop(device_infos);
 
     let type_ = element.r#type();
-    let page = element.usage_page();
-    let usage = element.usage();
 
     if element_is_axis(type_, page, usage) {
         let event = Event::new(
@@ -848,17 +876,7 @@ unsafe extern "C-unwind" fn input_value_cb(
         // practical outcome of this conversion is that there are extra "released" axis events for
         // the unused axis. For example, pressing just "up" will also give you a "released" event
         // for either the left or right button, even if it wasn't pressed before pressing "up".
-        let x_axis_value = match dpad_value {
-            5..=7 => -1, // left
-            1..=3 => 1,  // right
-            _ => 0,
-        };
-        // Since we're emulating an inverted macOS gamepad axis, down is positive and up is negative
-        let y_axis_value = match dpad_value {
-            3..=5 => 1,      // down
-            0 | 1 | 7 => -1, // up
-            _ => 0,
-        };
+        let [x_axis_value, y_axis_value] = hat_axes(dpad_value);
 
         let x_axis_event = Event::new(
             id,
@@ -884,4 +902,19 @@ unsafe extern "C-unwind" fn input_value_cb(
         let _ = tx.send((x_axis_event, None));
         let _ = tx.send((y_axis_event, None));
     }
+}
+
+pub(super) fn hat_axes(dpad_value: isize) -> [i32; 2] {
+    let x = match dpad_value {
+        5..=7 => -1, // left
+        1..=3 => 1,  // right
+        _ => 0,
+    };
+    // macOS gamepad axes have positive Y pointing down.
+    let y = match dpad_value {
+        3..=5 => 1,      // down
+        0 | 1 | 7 => -1, // up
+        _ => 0,
+    };
+    [x, y]
 }
